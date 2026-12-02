@@ -140,6 +140,9 @@ def parse_street_number_name(address):
     return number, " ".join(rest).strip()
 
 
+LAST_ROW = None
+
+
 def lookup_owner_by_address(driver, street_number, street_name, timeout=20):
     """
     San Patricio CAD's eSearch portal (BIS Consultants platform, same
@@ -206,11 +209,15 @@ def lookup_owner_by_address(driver, street_number, street_name, timeout=20):
     except Exception:
         return ""
 
+    global LAST_ROW
+    LAST_ROW = None
     if len(rows) != 1:
         return ""
     # Header confirmed live: Property ID, Year, Geo ID, Nbrhd. Code, Type,
-    # Owner Name, Owner ID, Situs Address, ... -- Owner Name is index 5.
+    # Owner Name, Owner ID, Situs Address, Legal, Value ($), ... -- Owner Name is index 5.
+    # 2026-12-02: the same row also carries prop id (0), legal (8) and the roll value (9); kept in LAST_ROW for enrich_owners().
     row = rows[0]
+    LAST_ROW = row
     return row[5].strip() if len(row) > 5 else ""
 
 
@@ -221,26 +228,39 @@ def enrich_owners(records, driver):
     """
     candidates = [
         r for r in records
-        if not (r.get("owner") or "").strip() and (r.get("address") or "").strip()
+        if (r.get("address") or "").strip()
+        and (not (r.get("owner") or "").strip() or not r.get("appraised_value") or not r.get("prop_id"))
     ]
     if not candidates:
         return records
 
-    log.info(f"Owner enrichment: {len(candidates)} candidates")
+    log.info(f"Owner/value enrichment: {len(candidates)} candidates")
     found = 0
     for rec in candidates:
         number, name = parse_street_number_name(rec["address"])
         if not number or not name:
             continue
         owner = lookup_owner_by_address(driver, number, name)
-        if owner and not is_entity_name(owner) and looks_like_personal_name(owner):
-            rec["owner"] = owner.title()
-            found += 1
-            log.info(f"  [{rec['doc_number']}] owner: -> {rec['owner']!r}")
-        elif owner:
-            rec["owner"] = owner.title()
+        row = LAST_ROW
+        had_owner = bool((rec.get("owner") or "").strip())
+        if owner and not had_owner:
+            if not is_entity_name(owner) and looks_like_personal_name(owner):
+                rec["owner"] = owner.title()
+                found += 1
+                log.info(f"  [{rec['doc_number']}] owner: -> {rec['owner']!r}")
+            else:
+                rec["owner"] = owner.title()
+        if row and len(row) > 9:
+            # 2026-12-02: same single-match row also gives prop id and the roll value (no extra page load)
+            if not rec.get("prop_id") and row[0].strip():
+                rec["prop_id"] = row[0].strip()
+            val = re.sub(r"[^0-9]", "", row[9])
+            if val and not rec.get("appraised_value"):
+                rec["appraised_value"] = val
+            if not rec.get("enrich_source"):
+                rec["enrich_source"] = "SPCAD:address"
         time.sleep(1)
-    log.info(f"Owner enrichment: {found}/{len(candidates)} personal names found")
+    log.info(f"Owner/value enrichment: {found}/{len(candidates)} new personal names found")
     return records
 
 
