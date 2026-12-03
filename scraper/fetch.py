@@ -264,6 +264,53 @@ def enrich_owners(records, driver):
     return records
 
 
+# -- 2026-12-03: foreclosure-notice reader merge --------------------------------
+# data/notices.json is written by county-enrich/notice_reader_local.py, which runs
+# on the office PC (GitHub's runners get Cloudflare-blocked on /doc/ pages). It holds
+# what was READ off each notice: street address, borrower, lender, loan amount/date,
+# trustee. Fill only blanks -- never overwrite something the county data already gave.
+NOTICES_PATH = Path("data/notices.json")
+
+
+def apply_notice_data(records, style="sanpatricio"):
+    try:
+        store = json.loads(NOTICES_PATH.read_text(encoding="utf-8")).get("notices", {})
+    except Exception:
+        return records
+    n_addr = n_any = 0
+    for r in records:
+        nt = store.get(str(r.get("doc_number", "")))
+        if not nt or nt.get("status") != "ok":
+            continue
+        touched = False
+        if nt.get("address") and not (r.get("address") or "").strip():
+            st = nt["address"].upper()
+            city = (nt.get("city") or "").upper()
+            z = nt.get("zip") or ""
+            r["address"] = (f"{st} " + chr(10) + f"{city}, TX {z}" if style == "nueces" else f"{st}, {city}, TEXAS, {z}").strip()
+            if city:
+                r["city"] = nt["city"]
+            if z:
+                r["zip"] = z
+            r["flags"] = list(dict.fromkeys((r.get("flags") or []) + ["ADDRESS FROM NOTICE"]))
+            r["flags"] = [f for f in r["flags"] if f != "INDEX_INCOMPLETE"]
+            n_addr += 1
+            touched = True
+        if nt.get("borrower") and not (r.get("owner") or "").strip():
+            r["owner"] = nt["borrower"]
+            touched = True
+        for k_src, k_dst in (("lender", "lender"), ("loan_amount", "loan_amount"), ("loan_date", "loan_date"), ("trustee", "trustee")):
+            if nt.get(k_src) and not r.get(k_dst):
+                r[k_dst] = nt[k_src]
+                touched = True
+        if touched:
+            r["notice_read"] = True
+            n_any += 1
+    if n_any:
+        log.info(f"Notice data merged into {n_any} records ({n_addr} new addresses)")
+    return records
+
+
 def get_driver():
     opts = Options()
     opts.add_argument("--headless=new")
@@ -724,6 +771,7 @@ def main():
     try:
         new_recs = scrape_foreclosures(known_docs, driver, run_ts)
         all_records = dedup(existing, new_recs)
+        all_records = apply_notice_data(all_records)
         all_records = enrich_owners(all_records, driver)
     finally:
         driver.quit()
